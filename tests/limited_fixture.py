@@ -5,6 +5,7 @@ from threading import Lock
 from unittest.mock import patch
 
 from dispatch.delivery import DeliveryClient, DeviceUnavailable, request_json
+from dispatch.limited_delivery import LimitedPadClient
 from tests.support import ShiftCase
 
 
@@ -19,12 +20,17 @@ class PadCall:
         return request_json(base_url, self.path, body, query=dict(self.query))
 
 
-class RecordedPadClient(DeliveryClient):
-    def __init__(self, base_url):
-        super().__init__(base_url)
-        self._mutex = Lock()
-        self._calls = []
-        self._loss = None
+class _RecordingMixin:
+    def _record(self, path, body, query):
+        recorded = PadCall(path, json.dumps(body) if body is not None else None,
+                           tuple((query or {}).items()))
+        phase = None
+        with self._mutex:
+            self._calls.append(recorded)
+            if self._loss is not None and self._loss[0] == path:
+                _, phase = self._loss
+                self._loss = None
+        return phase
 
     def calls(self, path):
         with self._mutex:
@@ -38,20 +44,38 @@ class RecordedPadClient(DeliveryClient):
                 raise RuntimeError("a simulated loss is already scheduled")
             self._loss = (path, phase)
 
+
+class RecordedPadClient(_RecordingMixin, DeliveryClient):
+    def __init__(self, base_url):
+        super().__init__(base_url)
+        self._mutex = Lock()
+        self._calls = []
+        self._loss = None
+
     def _call(self, path, body=None, *, query=None):
-        recorded = PadCall(path, json.dumps(body) if body is not None else None,
-                           tuple((query or {}).items()))
-        phase = None
-        with self._mutex:
-            self._calls.append(recorded)
-            if self._loss is not None and self._loss[0] == path:
-                _, phase = self._loss
-                self._loss = None
+        phase = self._record(path, body, query)
         if phase == "before":
             raise DeviceUnavailable("fixture withheld this request")
         result = super()._call(path, body, query=query)
         if phase == "after":
             raise DeviceUnavailable("fixture discarded this reply")
+        return result
+
+
+class RecordedLimitedPadClient(_RecordingMixin, LimitedPadClient):
+    def __init__(self, base_url):
+        super().__init__(base_url)
+        self._mutex = Lock()
+        self._calls = []
+        self._loss = None
+
+    def _call(self, path, body=None, *, query=None):
+        phase = self._record(path, body, query)
+        if phase == "before":
+            raise DeviceUnavailable("fixture withheld this limited request")
+        result = super()._call(path, body, query=query)
+        if phase == "after":
+            raise DeviceUnavailable("fixture discarded this limited reply")
         return result
 
 

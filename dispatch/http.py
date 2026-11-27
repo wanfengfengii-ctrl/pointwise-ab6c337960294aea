@@ -4,12 +4,14 @@ from closeout.close import close
 from closeout.history import read_close
 from closeout.report_store import ReportStore
 from dispatch.delivery import submit_order
+from dispatch.limited_orders import LimitedOrderStore, limited_result
+from dispatch.limited_shift import limited_issue, limited_lookup
 from dispatch.orders import OrderStore, issue
 from dispatch.receipts import ReceiptStore
 from dispatch.reconcile import confirm_evidence, lookup
 from pad.http import DatabaseServer, JsonHandler, connect
 from programme.cues import CueDraft, identifier, integer
-from programme.freeze import freeze, read_release
+from programme.freeze import freeze, read_release, resolve_frozen_cue
 from programme.revisions import RevisionStore
 from proof.samples import ProofSheetStore, preview
 
@@ -37,12 +39,17 @@ class OperatorHandler(JsonHandler):
 
     def _post(self):
         route = self.route
-        if route not in ('/initialize', '/edit', '/preview', '/freeze', '/issue', '/close'):
+        if route not in (
+            '/initialize', '/edit', '/preview', '/freeze', '/issue', '/close',
+            '/limited_issue',
+        ):
             raise LookupError('operator route not found')
         body = self.body()
         with closing(connect(self.server.database)) as db:
             if route == '/issue':
                 return self._issue(db, body)
+            if route == '/limited_issue':
+                return self._limited_issue(db, body)
             if route == '/close':
                 return close(
                     OrderStore(db), ReceiptStore(db), ReportStore(db), self.server.device,
@@ -93,6 +100,18 @@ class OperatorHandler(JsonHandler):
             receipt = confirm_evidence(orders, receipts, accepted.order_id, evidence)
         return order_result(orders.require(accepted.order_id), receipt or receipts.read(accepted.order_id))
 
+    def _limited_issue(self, db, body):
+        orders = LimitedOrderStore(db)
+        order_id = identifier(body['order_id'], 'order_id')
+        version = identifier(body['version'], 'version')
+        round_id = identifier(body['round_id'], 'round_id')
+        cue = identifier(body['cue'], 'cue')
+        order = limited_issue(
+            orders, self.server.limited_device, order_id, version, round_id, cue,
+            lambda v, r, c: resolve_frozen_cue(db, v, r, c),
+        )
+        return limited_result(order)
+
     def _get(self):
         with closing(connect(self.server.database)) as db:
             if self.route == '/draft':
@@ -106,13 +125,21 @@ class OperatorHandler(JsonHandler):
                 return order_result(orders.require(order_id), receipt)
             if self.route == '/read_close':
                 return read_close(ReportStore(db), self.query('close_id')).as_dict()
+            if self.route == '/limited_lookup':
+                order = limited_lookup(
+                    LimitedOrderStore(db), self.server.limited_device,
+                    self.query('order_id'),
+                )
+                return limited_result(order)
             raise LookupError('operator route not found')
 
 
-def make_operator_server(database, profile, device, seed_version, seed_cues, port=0):
+def make_operator_server(database, profile, device, seed_version, seed_cues, port=0,
+                         limited_device=None):
     server = DatabaseServer(port, OperatorHandler, database)
     server.profile = profile
     server.device = device
+    server.limited_device = limited_device if limited_device is not None else device
     server.seed_version = seed_version
     server.seed_cues = seed_cues
     return server

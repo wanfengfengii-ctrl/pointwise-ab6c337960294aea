@@ -35,6 +35,8 @@ POST 请求携带 JSON 对象，GET 参数放在 URL 查询中。标识为非空
 | GET `/release` | `version` | 固定版本和已通过校样的控制段 |
 | POST `/issue` | `order_id`, `version`, `round_id`, `cue` | 正式原单、占用交接及待核或已核状态 |
 | GET `/lookup` | `order_id` | 已有首执、经原号核实的首执或 `pending` |
+| POST `/limited_issue` | `order_id`, `version`, `round_id`, `cue` | 双格留证发令：`order_id`、`status`、`receipt` |
+| GET `/limited_lookup` | `order_id` | 留证单状态，可核收和交回格位，但不实振 |
 | POST `/close` | `close_id`, `version`, `round_ids` | `signed` 固定快照，或含 `pending_orders` 和 `issues` 的 `pending` |
 | GET `/read_close` | `close_id` | 按原行序复读签存的快照 |
 
@@ -53,9 +55,18 @@ POST 请求携带 JSON 对象，GET 参数放在 URL 查询中。标识为非空
 | GET `/slot` | `slot` | 当前占用 `empty`, `pending` 或 `executed`，以及当前结局 |
 | GET `/result` | `order_id` | 该正式单的实际证据，尚无证据时 `effect` 为 `null` |
 | GET `/effects` | 无 | 按实振序号列出设备事实 |
+| GET `/limited_slots` | 无 | 始终两项的留证格状态：`slot`、`status`、`order_id`、`effect` |
 | POST `/controls` | `order_id`, `pause`, `drop_reply` | 设置本次进程的手动演练控制 |
 
 `pause=true` 允许先登记短号再停在实振提交前。`drop_reply=true` 只丢弃下一次首次实振提交后的回包，可通过公开查询核实设备结局。控制随进程重开清除。设备短号按固定规格循环，当前占用执行完毕后可交给下一单。帧在换用后失去执行资格，历史实振仍可按原号查询。
+
+## 双格留证发令
+
+`/limited_issue` 与 `/limited_lookup` 走独立的留证通道，与普通发令、普通闭场互不影响。触觉端只持久保留两个固定格（格号 1、2）和固定数量的控制状态（下一实振序号、每格一代号）。两格各自推进：占格待振为 `pending`，实振后在该格内可读到含原单号、序号、冻结出处和实际段表的完整原证（`executed`）。
+
+值班台先为每单持久保存不透明 `frame`，经内部取格取得格号和代号后登记。满格或结局尚未核实时返回 `pending` 且 `receipt` 为 `null`。只有值班台把完整原证持久核收为 `confirmed` 后，才会释放对应格；释放回包丢失时同号同参续办即可补放，已确认原证在触觉端停开期间仍可按原号读回。`/limited_lookup` 可核收原证并交回格位，但本身绝不触发实振。同号同参重投复领同一笔实振，异参返回 409，未知单返回 404。
+
+实振序号在留证通道内从 1 起逐次递增，与普通 `/effects` 各自独立。已移交的原证随释放从格行删除，触觉端不保留逐单退役记录；重送旧登记会因代号失效得到 `busy`，旧执行、取证和释放因帧已退役得到中性的 `invalid`、空 `effect` 或 `unknown`，均不占格、不实振、不改变现有占用。
 
 ## 固定班次
 

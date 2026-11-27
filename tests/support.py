@@ -69,6 +69,17 @@ class ShiftCase(TestCase):
     def close(self, close_id, rounds=('R1', 'R2'), *, version='show'):
         return self.op('/close', {'close_id': close_id, 'version': version, 'round_ids': list(rounds)})
 
+    def limited_issue(self, order_id, *, version='show', round_id='R1', cue='A'):
+        return self.op('/limited_issue', {
+            'order_id': order_id, 'version': version, 'round_id': round_id, 'cue': cue,
+        })
+
+    def limited_lookup(self, order_id):
+        return self.op('/limited_lookup', order_id=order_id)
+
+    def limited_slots(self):
+        return self.pad('/limited_slots')['slots']
+
     @staticmethod
     def frame(order):
         return {'order_id': order['order_id'], **order['source'], **order['delivery']}

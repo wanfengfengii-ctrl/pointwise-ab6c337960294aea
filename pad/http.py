@@ -7,9 +7,10 @@ from urllib.parse import parse_qs, urlsplit
 
 from pad.execute import deliver
 from pad.journal import EffectJournal
+from pad.limited import LIMITED_SLOT_IDS, LimitedSlotStore, limited_slot_view
 from pad.slots import PadRequest, SlotGrant, SlotStore
 from pad.status import read_current_slot, read_effects, read_original_result
-from programme.cues import Conflict, identifier
+from programme.cues import Conflict, identifier, integer
 
 
 def connect(database):
@@ -121,7 +122,11 @@ class PadHandler(JsonHandler):
 
     def _post(self):
         route = self.route
-        if route not in ('/controls', '/reserve', '/deliver'):
+        if route not in (
+            '/controls', '/reserve', '/deliver',
+            '/limited_assign', '/limited_register', '/limited_deliver',
+            '/limited_collect', '/limited_release',
+        ):
             raise LookupError('pad route not found')
         body = self.body()
         controls = self.server.controls
@@ -129,17 +134,19 @@ class PadHandler(JsonHandler):
             controls.configure(identifier(body['order_id'], 'order_id'), body['pause'], body['drop_reply'])
             return {'status': 'configured'}
         profile = self.server.profile
-        request = PadRequest.from_dict(body, profile)
         with closing(connect(self.server.database)) as db, db:
             db.execute('BEGIN IMMEDIATE')
             journal = EffectJournal(db)
+            if route.startswith('/limited_'):
+                return self._limited(route, body, profile, db, controls)
             slots = SlotStore(db, profile, journal)
             if route == '/reserve':
-                grant = slots.reserve(request)
+                grant = slots.reserve(PadRequest.from_dict(body, profile))
                 return {
                     'status': 'reserved' if grant is not None else 'busy',
                     'grant': grant.as_dict() if grant is not None else None,
                 }
+            request = PadRequest.from_dict(body, profile)
             outcome = deliver(
                 slots, journal, request, SlotGrant.from_dict(body),
                 paused=controls.is_paused(request.order_id),
@@ -148,6 +155,49 @@ class PadHandler(JsonHandler):
             self.close_connection = True
             return None
         return outcome.as_dict()
+
+    def _limited(self, route, body, profile, db, controls):
+        limited = LimitedSlotStore(db)
+        if route == '/limited_assign':
+            assignment = limited.assign()
+            if assignment is None:
+                return {'status': 'busy', 'slot': None, 'generation': None}
+            slot, generation = assignment
+            return {'status': 'assigned', 'slot': slot, 'generation': generation}
+        request = PadRequest.from_dict(body, profile)
+        slot = integer(body['slot'], 'slot', 1)
+        if slot not in LIMITED_SLOT_IDS:
+            raise LookupError('slot is outside the retained-evidence pad')
+        frame = identifier(body['frame'], 'frame')
+        if route == '/limited_register':
+            generation = integer(body['generation'], 'generation', 0)
+            occupancy = limited.register(request, slot, generation, frame)
+            return {
+                'status': 'reserved' if occupancy is not None else 'busy',
+                'slot': slot,
+            }
+        if route == '/limited_deliver':
+            occupancy, outcome = limited.deliver(
+                request, slot, frame, paused=controls.is_paused(request.order_id),
+            )
+            if outcome == 'invalid':
+                return {'outcome': 'invalid', 'effect': None}
+            if outcome == 'executed' and controls.consume_drop(request.order_id):
+                self.close_connection = True
+                return None
+            return {'outcome': outcome, 'effect': occupancy.effect()}
+        if route == '/limited_collect':
+            try:
+                occupancy = limited.collect(slot, frame)
+            except LookupError:
+                # A retired frame must produce a neutral empty answer rather
+                # than occupying a slot or changing any现场 state.
+                return {'effect': None}
+            if occupancy.status != 'executed':
+                return {'effect': None}
+            return {'effect': occupancy.effect()}
+        released = limited.release(slot, frame)
+        return {'status': 'released' if released else 'unknown', 'slot': slot}
 
     def _get(self):
         with closing(connect(self.server.database)) as db, db:
@@ -162,6 +212,9 @@ class PadHandler(JsonHandler):
                 return read_original_result(journal, self.query('order_id'))
             if self.route == '/effects':
                 return read_effects(journal)
+            if self.route == '/limited_slots':
+                limited = LimitedSlotStore(db)
+                return {'slots': [limited_slot_view(item) for item in limited.snapshot()]}
             raise LookupError('pad route not found')
 
 
